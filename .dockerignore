@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+
+# Data / generated
+chroma_store/
+data/
+*.pptx
+
+# Frontend build artifacts (built inside the container)
+frontend/node_modules/
+frontend/dist/
+
+# Dev / editor
+.claude/
+.vscode/
+.idea/
+*.md
+!README.md

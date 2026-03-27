@@ -1,0 +1,513 @@
+{
+  "project": {
+    "name": "AI Document Assistant",
+    "description": "Full-stack AI-powered document analysis and presentation generation system. Users upload PDFs, ask questions via RAG or direct LLM, and auto-generate PowerPoint presentations.",
+    "stack": {
+      "backend": "Python FastAPI + LangChain",
+      "frontend": "React 19",
+      "llm": "Ollama (Gemma3 27B for routing/answering, BGE-M3 for embeddings)",
+      "vector_db": "Chroma",
+      "ppt_generation": "python-pptx"
+    }
+  },
+  "files": {
+    "main.py": {
+      "type": "backend",
+      "role": "FastAPI application entry point and router setup",
+      "functions": [],
+      "imports": ["fastapi.FastAPI", "fastapi.middleware.cors.CORSMiddleware", "routes.upload", "routes.qa", "routes.summarize", "routes.ask_modes", "routes.ppt"],
+      "exports": ["app"],
+      "calls": [],
+      "called_by": [],
+      "notes": "Registers 5 routers, allows CORS from http://localhost:3000"
+    },
+    "config.py": {
+      "type": "backend",
+      "role": "Centralized LLM and embedding model configuration",
+      "functions": [],
+      "global_vars": {
+        "router_llm": "ChatOllama(model='gemma3:27b-cloud') - routes user queries",
+        "answer_llm": "ChatOllama(model='gemma3:27b-cloud') - generates answers",
+        "embeddings": "OllamaEmbeddings(model='BGE-M3:latest') - text to vectors"
+      },
+      "imports": ["langchain_ollama.ChatOllama", "langchain_ollama.OllamaEmbeddings"],
+      "exports": ["router_llm", "answer_llm", "embeddings"],
+      "calls": [],
+      "called_by": ["agent.py", "tools.py", "pdf_service.py", "routes/upload.py", "routes/ask_modes.py"]
+    },
+    "vectorstore.py": {
+      "type": "backend",
+      "role": "Vector store initialization and management using Chroma",
+      "functions": {
+        "reset_vectorstore": {
+          "params": ["embeddings"],
+          "returns": "Chroma instance",
+          "description": "Clears existing vectorstore and creates a new empty Chroma instance",
+          "calls": ["Chroma (langchain_chroma)"],
+          "called_by": ["pdf_service.process_pdf"]
+        },
+        "get_vectorstore": {
+          "params": ["embeddings"],
+          "returns": "Chroma instance",
+          "description": "Returns existing vectorstore or creates a new one if none exists",
+          "calls": ["Chroma (langchain_chroma)"],
+          "called_by": ["tools.search_tool", "pdf_service.process_pdf"]
+        }
+      },
+      "global_vars": {
+        "vectorstore": "Chroma instance (initially None)",
+        "all_docs": "List of all processed document chunks"
+      },
+      "imports": ["langchain_chroma.Chroma"],
+      "exports": ["vectorstore", "all_docs", "reset_vectorstore", "get_vectorstore"],
+      "called_by": ["pdf_service.py", "tools.py"]
+    },
+    "pdf_service.py": {
+      "type": "backend",
+      "role": "PDF file processing and document chunking pipeline",
+      "functions": {
+        "process_pdf": {
+          "params": ["file (bytes)", "embeddings"],
+          "returns": "(chunks_added: int, total_chunks: int)",
+          "description": "Loads PDF, splits into chunks, stores in vectorstore and all_docs list",
+          "steps": [
+            "Clear all_docs",
+            "Reset vectorstore",
+            "Write file to temp location",
+            "Load PDF using PyPDFLoader",
+            "Add metadata (file_name: uploaded_file)",
+            "Split into chunks (size=800, overlap=150)",
+            "Store in all_docs and vectorstore",
+            "Clean up temp file"
+          ],
+          "calls": ["vectorstore.reset_vectorstore", "vectorstore.get_vectorstore", "vectorstore.all_docs", "PyPDFLoader", "RecursiveCharacterTextSplitter"],
+          "called_by": ["routes/upload.upload_pdf"]
+        }
+      },
+      "imports": ["langchain_community.document_loaders.PyPDFLoader", "langchain_classic.text_splitter.RecursiveCharacterTextSplitter", "vectorstore"],
+      "exports": ["process_pdf"],
+      "called_by": ["routes/upload.py"]
+    },
+    "ppt_service.py": {
+      "type": "backend",
+      "role": "Convert structured slide data to PowerPoint (.pptx) files",
+      "functions": {
+        "create_ppt": {
+          "params": ["slides_json (dict | str)"],
+          "returns": "str (file path: 'presentation_output.pptx')",
+          "description": "Takes structured slide JSON and generates a .pptx file using python-pptx",
+          "input_schema": {
+            "slides": [{"title": "string", "bullets": ["string"]}]
+          },
+          "steps": [
+            "Parse JSON if string input",
+            "Create Presentation object",
+            "For each slide: get layout 1, add slide, set title, add bullet points",
+            "Save to file",
+            "Return file path"
+          ],
+          "calls": ["pptx.Presentation"],
+          "called_by": ["tools.ppt_tool"]
+        }
+      },
+      "imports": ["json", "pptx.Presentation"],
+      "exports": ["create_ppt"],
+      "called_by": ["tools.py"]
+    },
+    "agent.py": {
+      "type": "backend",
+      "role": "Creates the LangChain agent that routes queries to appropriate tools",
+      "functions": [],
+      "global_vars": {
+        "system_prompt": "Instructions for agent tool-routing rules",
+        "tools": "[search_tool, direct_tool, ppt_tool]",
+        "agent": "Created agent instance using create_agent()"
+      },
+      "routing_rules": {
+        "PowerPoint/PPT/slides query": "calls slides_generator_tool",
+        "documents uploaded": "prefers document_qa_tool",
+        "general question": "calls general_chat_tool"
+      },
+      "imports": ["langchain.agents.create_agent", "tools (search_tool, direct_tool, ppt_tool)", "config.router_llm"],
+      "exports": ["agent"],
+      "calls": ["tools.search_tool", "tools.direct_tool", "tools.ppt_tool", "config.router_llm"],
+      "called_by": ["routes/qa.py"]
+    },
+    "tools.py": {
+      "type": "backend",
+      "role": "LangChain tools exposing QA modes to the agent",
+      "functions": {
+        "search_tool": {
+          "tool_name": "document_qa_tool",
+          "params": ["query: str"],
+          "returns": "str (formatted answer with source metadata)",
+          "description": "Answers questions using uploaded documents via RAG (RetrievalQA)",
+          "steps": [
+            "Get vectorstore",
+            "Create retriever (k=4)",
+            "Create RetrievalQA chain",
+            "Invoke with query",
+            "Return formatted answer + sources"
+          ],
+          "calls": ["vectorstore.get_vectorstore", "config.embeddings", "config.answer_llm", "langchain_classic.chains.RetrievalQA"],
+          "called_by": ["agent.agent", "routes/ask_modes.ask_rag"]
+        },
+        "direct_tool": {
+          "tool_name": "general_chat_tool",
+          "params": ["query: str"],
+          "returns": "str (formatted answer with metadata)",
+          "description": "Answers general questions directly from the LLM without document retrieval",
+          "steps": [
+            "Invoke answer_llm directly",
+            "Extract content",
+            "Return formatted answer"
+          ],
+          "calls": ["config.answer_llm"],
+          "called_by": ["agent.agent", "routes/ask_modes.ask_direct"]
+        },
+        "ppt_tool": {
+          "tool_name": "slides_generator_tool",
+          "params": ["query: str = ''"],
+          "returns": "FileResponse (.pptx) or dict (error)",
+          "description": "Generates PowerPoint presentation from uploaded documents",
+          "steps": [
+            "Check all_docs not empty",
+            "Summarize all docs with map_reduce chain",
+            "Split summary into chunks (max 600 chars)",
+            "For each chunk: create slide prompt, invoke LLM, parse JSON, validate structure",
+            "Call create_ppt() with collected slides",
+            "Return FileResponse"
+          ],
+          "calls": ["vectorstore.all_docs", "config.answer_llm", "langchain_classic.chains.load_summarize_chain", "ppt_service.create_ppt"],
+          "called_by": ["agent.agent", "routes/ppt.generate_ppt"]
+        }
+      },
+      "imports": ["langchain.tools.tool", "langchain_classic.chains.RetrievalQA", "langchain_classic.chains.load_summarize_chain", "fastapi.responses.FileResponse", "vectorstore", "config", "ppt_service"],
+      "exports": ["search_tool", "direct_tool", "ppt_tool"],
+      "called_by": ["agent.py", "routes/ask_modes.py", "routes/ppt.py"]
+    },
+    "routes/upload.py": {
+      "type": "backend",
+      "role": "PDF upload API endpoint",
+      "functions": {
+        "upload_pdf": {
+          "method": "POST",
+          "endpoint": "/upload_pdf/",
+          "params": ["file: UploadFile"],
+          "returns": "JSON {status, chunks_added, total_chunks}",
+          "description": "Receives uploaded PDF and processes it into vectorstore",
+          "calls": ["pdf_service.process_pdf", "config.embeddings"],
+          "called_by": ["main.py (registered router)", "App.js (uploadPDF)"]
+        }
+      },
+      "imports": ["fastapi.APIRouter", "fastapi.UploadFile", "pdf_service", "config"],
+      "exports": ["router"],
+      "called_by": ["main.py"]
+    },
+    "routes/qa.py": {
+      "type": "backend",
+      "role": "Agent-based query endpoints",
+      "functions": {
+        "askmoreinfo": {
+          "method": "GET",
+          "endpoint": "/AskMoreInfo/",
+          "params": ["query: str"],
+          "returns": "Raw agent result",
+          "description": "Returns full raw agent result for a query",
+          "calls": ["agent.agent"],
+          "called_by": ["main.py (registered router)"]
+        },
+        "ask": {
+          "method": "GET",
+          "endpoint": "/ask/",
+          "params": ["query: str"],
+          "returns": "JSON {answer}",
+          "description": "Invokes agent and returns formatted answer from last message",
+          "calls": ["agent.agent"],
+          "called_by": ["main.py (registered router)", "App.js (sendMessage via /ask/)"]
+        }
+      },
+      "imports": ["fastapi.APIRouter", "agent"],
+      "exports": ["router"],
+      "called_by": ["main.py"]
+    },
+    "routes/ask_modes.py": {
+      "type": "backend",
+      "role": "Direct tool invocation endpoints - bypasses agent routing",
+      "functions": {
+        "ask_rag": {
+          "method": "GET",
+          "endpoint": "/ask_rag/",
+          "params": ["query: str"],
+          "returns": "str (answer with tool/source metadata)",
+          "description": "Directly invokes search_tool (RAG) without agent routing",
+          "calls": ["tools.search_tool"],
+          "called_by": ["main.py (registered router)", "App.js (sendMessage in rag mode)"]
+        },
+        "ask_direct": {
+          "method": "GET",
+          "endpoint": "/ask_direct/",
+          "params": ["query: str"],
+          "returns": "str (answer with tool/source metadata)",
+          "description": "Directly invokes direct_tool (LLM only) without agent routing",
+          "calls": ["tools.direct_tool"],
+          "called_by": ["main.py (registered router)", "App.js (sendMessage in direct mode)"]
+        }
+      },
+      "imports": ["fastapi.APIRouter", "tools"],
+      "exports": ["router"],
+      "called_by": ["main.py"]
+    },
+    "routes/ppt.py": {
+      "type": "backend",
+      "role": "PowerPoint generation endpoint",
+      "functions": {
+        "generate_ppt": {
+          "method": "GET",
+          "endpoint": "/ppt/",
+          "params": ["query: str = ''"],
+          "returns": "FileResponse (.pptx) or dict (error)",
+          "description": "Triggers PPT generation from uploaded documents",
+          "calls": ["tools.ppt_tool"],
+          "called_by": ["main.py (registered router)", "App.js (generatePpt)"]
+        }
+      },
+      "imports": ["fastapi.APIRouter", "tools"],
+      "exports": ["router"],
+      "called_by": ["main.py"]
+    },
+    "routes/summarize.py": {
+      "type": "backend",
+      "role": "Summarization endpoint (stub/placeholder)",
+      "functions": {
+        "summarize": {
+          "method": "GET",
+          "endpoint": "/summarize",
+          "params": [],
+          "returns": "JSON {summary: 'Not implemented yet'}",
+          "description": "Placeholder - not implemented",
+          "calls": [],
+          "called_by": ["main.py (registered router)"]
+        }
+      },
+      "imports": ["fastapi.APIRouter"],
+      "exports": ["router"],
+      "status": "placeholder"
+    },
+    "ai-frontend/src/App.js": {
+      "type": "frontend",
+      "role": "Main React application component - chat UI and API communication",
+      "state": {
+        "apiBaseUrl": "Backend base URL (http://localhost:8000)",
+        "messages": "Chat history [{text, sender}]",
+        "input": "Current message input text",
+        "file": "Selected PDF file",
+        "isSending": "Boolean - message send in progress",
+        "isUploading": "Boolean - PDF upload in progress",
+        "isGeneratingPpt": "Boolean - PPT generation in progress",
+        "uploadStatus": "Status message string",
+        "answerMode": "'rag' or 'direct' - which backend endpoint to use"
+      },
+      "computed": {
+        "askEndpoint": "Returns /ask_direct/ or /ask_rag/ based on answerMode"
+      },
+      "functions": {
+        "sendMessage": {
+          "params": [],
+          "returns": "Promise",
+          "description": "Sends user query to backend and adds AI response to chat",
+          "steps": [
+            "Validate input",
+            "Add user message to chat",
+            "Clear input",
+            "Fetch from askEndpoint",
+            "Parse response",
+            "Add AI response to chat"
+          ],
+          "calls": ["fetch(askEndpoint?query=...)"],
+          "triggers": "button click or Enter key"
+        },
+        "uploadPDF": {
+          "params": [],
+          "returns": "Promise",
+          "description": "Uploads selected PDF file to backend for processing",
+          "steps": [
+            "Validate file selected",
+            "Create FormData",
+            "POST to /upload_pdf/",
+            "Display status message"
+          ],
+          "calls": ["fetch(/upload_pdf/, POST)"],
+          "triggers": "Upload PDF button click"
+        },
+        "generatePpt": {
+          "params": [],
+          "returns": "Promise",
+          "description": "Requests PPT generation and triggers browser download",
+          "steps": [
+            "Fetch /ppt/",
+            "Convert response to blob",
+            "Create download link",
+            "Trigger download of generated_presentation.pptx"
+          ],
+          "calls": ["fetch(/ppt/)"],
+          "triggers": "Generate PPT button click"
+        },
+        "onMessageKeyDown": {
+          "params": ["event"],
+          "returns": "void",
+          "description": "Sends message on Enter key (without Shift)",
+          "calls": ["sendMessage"],
+          "triggers": "keydown event on input field"
+        }
+      },
+      "imports": ["react", "App.css"],
+      "called_by": ["ai-frontend/src/index.js"]
+    },
+    "ai-frontend/src/index.js": {
+      "type": "frontend",
+      "role": "React DOM rendering entry point",
+      "functions": [],
+      "description": "Creates ReactDOM root on #root div and renders App in StrictMode",
+      "imports": ["react", "react-dom/client", "App", "index.css", "reportWebVitals"],
+      "calls": ["App", "reportWebVitals"],
+      "called_by": ["public/index.html (script entry)"]
+    },
+    "ai-frontend/public/index.html": {
+      "type": "frontend",
+      "role": "HTML shell - React app mount point",
+      "functions": [],
+      "description": "Contains root div, meta tags, manifest link. React scripts inject bundle.",
+      "called_by": []
+    },
+    "ai-frontend/src/App.css": {
+      "type": "frontend",
+      "role": "Component styles for App.js",
+      "description": "Dark blue gradient background, blue accents (#4f8dff), glassmorphism effects, user/AI message differentiation",
+      "called_by": ["App.js"]
+    },
+    "ai-frontend/src/index.css": {
+      "type": "frontend",
+      "role": "Global styles",
+      "description": "Dark background (#070b12), system font stack, font smoothing",
+      "called_by": ["index.js"]
+    },
+    "server.js": {
+      "type": "deprecated",
+      "role": "Old Node.js/Express server (not integrated)",
+      "functions": {
+        "POST /chat": {
+          "description": "Returns fake AI response - marked as TEMP in comments",
+          "status": "unused"
+        }
+      },
+      "status": "deprecated - replaced by FastAPI backend"
+    }
+  },
+  "api_endpoints": {
+    "POST /upload_pdf/": {
+      "handler": "routes/upload.upload_pdf",
+      "purpose": "Upload and process a PDF into the vector store",
+      "request": "multipart/form-data with file",
+      "response": "{status, chunks_added, total_chunks}"
+    },
+    "GET /ask/": {
+      "handler": "routes/qa.ask",
+      "purpose": "Ask a question via the intelligent agent (auto-routes to best tool)",
+      "request": "?query=string",
+      "response": "{answer}"
+    },
+    "GET /AskMoreInfo/": {
+      "handler": "routes/qa.askmoreinfo",
+      "purpose": "Ask a question via agent and get raw full result",
+      "request": "?query=string",
+      "response": "raw agent output"
+    },
+    "GET /ask_rag/": {
+      "handler": "routes/ask_modes.ask_rag",
+      "purpose": "Ask using RAG (document retrieval) directly",
+      "request": "?query=string",
+      "response": "formatted answer string with source metadata"
+    },
+    "GET /ask_direct/": {
+      "handler": "routes/ask_modes.ask_direct",
+      "purpose": "Ask using LLM directly (no document retrieval)",
+      "request": "?query=string",
+      "response": "formatted answer string"
+    },
+    "GET /ppt/": {
+      "handler": "routes/ppt.generate_ppt",
+      "purpose": "Generate PowerPoint from uploaded documents",
+      "request": "?query=string (optional)",
+      "response": "FileResponse (.pptx binary) or {error}"
+    },
+    "GET /summarize": {
+      "handler": "routes/summarize.summarize",
+      "purpose": "Placeholder - not implemented",
+      "response": "{summary: 'Not implemented yet'}"
+    }
+  },
+  "data_flows": {
+    "pdf_upload": [
+      "App.js:uploadPDF → POST /upload_pdf/",
+      "routes/upload.upload_pdf → pdf_service.process_pdf",
+      "pdf_service → vectorstore.reset_vectorstore (clear old data)",
+      "pdf_service → PyPDFLoader (load PDF chunks)",
+      "pdf_service → RecursiveCharacterTextSplitter (chunk text)",
+      "pdf_service → vectorstore.all_docs (store chunks)",
+      "pdf_service → vectorstore.add_documents (index embeddings)",
+      "Response: {status, chunks_added, total_chunks} → App.js (display status)"
+    ],
+    "rag_question": [
+      "App.js:sendMessage (answerMode='rag') → GET /ask_rag/?query=...",
+      "routes/ask_modes.ask_rag → tools.search_tool.invoke",
+      "tools.search_tool → vectorstore.get_vectorstore",
+      "tools.search_tool → vectorstore.as_retriever(k=4)",
+      "tools.search_tool → RetrievalQA chain → config.answer_llm (Gemma3)",
+      "tools.search_tool → returns formatted answer + sources",
+      "Response: answer string → App.js (display in chat)"
+    ],
+    "direct_question": [
+      "App.js:sendMessage (answerMode='direct') → GET /ask_direct/?query=...",
+      "routes/ask_modes.ask_direct → tools.direct_tool.invoke",
+      "tools.direct_tool → config.answer_llm.invoke (Gemma3)",
+      "tools.direct_tool → returns formatted answer",
+      "Response: answer string → App.js (display in chat)"
+    ],
+    "agent_question": [
+      "App.js:sendMessage → GET /ask/?query=...",
+      "routes/qa.ask → agent.invoke",
+      "agent (agent.py) → routes query using system_prompt rules",
+      "agent → tools.search_tool OR tools.direct_tool OR tools.ppt_tool",
+      "chosen tool → LLM invocation",
+      "agent → extracts last message",
+      "Response: {answer} → App.js (display in chat)"
+    ],
+    "ppt_generation": [
+      "App.js:generatePpt → GET /ppt/",
+      "routes/ppt.generate_ppt → tools.ppt_tool.invoke",
+      "tools.ppt_tool → checks vectorstore.all_docs not empty",
+      "tools.ppt_tool → load_summarize_chain (map_reduce) → config.answer_llm",
+      "tools.ppt_tool → split summary into chunks",
+      "tools.ppt_tool → for each chunk: prompt LLM → parse JSON slide",
+      "tools.ppt_tool → ppt_service.create_ppt(slides_json)",
+      "ppt_service → python-pptx creates .pptx file",
+      "Response: FileResponse(.pptx) → App.js:generatePpt → browser download"
+    ]
+  },
+  "dependency_graph": {
+    "main.py": ["routes/upload.py", "routes/qa.py", "routes/ask_modes.py", "routes/ppt.py", "routes/summarize.py"],
+    "routes/upload.py": ["pdf_service.py", "config.py"],
+    "routes/qa.py": ["agent.py"],
+    "routes/ask_modes.py": ["tools.py"],
+    "routes/ppt.py": ["tools.py"],
+    "agent.py": ["tools.py", "config.py"],
+    "tools.py": ["vectorstore.py", "config.py", "ppt_service.py"],
+    "pdf_service.py": ["vectorstore.py", "config.py"],
+    "ppt_service.py": [],
+    "vectorstore.py": [],
+    "config.py": [],
+    "ai-frontend/src/index.js": ["ai-frontend/src/App.js"],
+    "ai-frontend/src/App.js": ["ai-frontend/src/App.css"]
+  }
+}

@@ -1,0 +1,22 @@
+services:
+
+  backend:
+    build: .
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./chroma_store:/app/chroma_store   # persist vector store across rebuilds
+    environment:
+      # Points the backend to the host machine's Ollama instance.
+      # On Windows/macOS host.docker.internal resolves automatically.
+      # On Linux add: extra_hosts: [host.docker.internal:host-gateway]
+      - OLLAMA_HOST=http://host.docker.internal:11434
+    extra_hosts:
+      - "host.docker.internal:host-gateway"   # Linux compatibility
+
+  frontend:
+    build: ./frontend
+    ports:
+      - "3000:80"
+    depends_on:
+      - backend
